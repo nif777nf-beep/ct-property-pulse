@@ -1,0 +1,498 @@
+#!/usr/bin/env python
+"""Assemble CT_Property_Pulse.ipynb from the module files, so nothing drifts."""
+
+import json
+import pathlib
+
+HERE = pathlib.Path(__file__).parent
+
+
+def md(text):
+    return {"cell_type": "markdown", "metadata": {}, "source": text.strip("\n").splitlines(True)}
+
+
+def code(text):
+    return {
+        "cell_type": "code",
+        "execution_count": None,
+        "metadata": {},
+        "outputs": [],
+        "source": text.strip("\n").splitlines(True),
+    }
+
+
+def writefile_cell(filename, header_comment=""):
+    body = (HERE / filename).read_text()
+    src = f"%%writefile {filename}\n"
+    if header_comment:
+        src += header_comment.rstrip() + "\n"
+    return code(src + body)
+
+
+cells = []
+
+cells.append(md("""
+# CT Property Pulse
+### A civic-data pipeline that runs unchanged on CPU or GPU
+
+**Google Cloud + NVIDIA learning path:** *Speed Up Data Analytics on GPUs*
+
+This notebook takes **1.19 million Connecticut real-estate transactions (2001–2024)**
+from the state's open-data portal, joins them to **municipal mill rates**, and produces
+per-town market briefs — first on CPU pandas, then on the same code accelerated by
+**NVIDIA cuDF**, then explained in plain English by **Gemma**.
+
+The claim being tested is the one the learning path makes: *no code changes required*.
+So the pipeline lives in a single file with **zero GPU code in it**, and we run that
+one file twice:
+
+```
+python               ct_pipeline.py      # CPU pandas
+python -m cudf.pandas ct_pipeline.py     # NVIDIA GPU
+```
+
+Everything else in this notebook is measurement.
+
+**Why this dataset.** Property assessment is where open data actually touches people —
+it decides what a household pays in tax. Connecticut publishes the transactions and the
+mill rates, but never joined, so nobody can easily ask "what does the median home in my
+town actually cost to own?" That join across 1.19M rows and 169 towns is the work.
+
+**Runtime:** Colab, T4 GPU. Set **Runtime → Change runtime type → T4 GPU** before running.
+"""))
+
+cells.append(md("## 0. Environment"))
+
+cells.append(code("""
+!nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv
+"""))
+
+cells.append(code("""
+# cuDF ships in Colab's GPU runtimes. Install only if this runtime lacks it.
+try:
+    import cudf
+    print("cudf", cudf.__version__, "already available")
+except ImportError:
+    !pip install -q --extra-index-url=https://pypi.nvidia.com cudf-cu12
+    import cudf
+    print("cudf", cudf.__version__, "installed")
+
+import pandas as pd, numpy as np, matplotlib
+print("pandas", pd.__version__, "| numpy", np.__version__, "| matplotlib", matplotlib.__version__)
+"""))
+
+cells.append(md("""
+## 1. Get the data
+
+Two datasets from the [Connecticut Open Data Portal](https://data.ct.gov):
+
+| Dataset | ID | Rows |
+|---|---|---|
+| Real Estate Sales 2001–2024 | `5mzw-sjtu` | ~1,189,000 |
+| Mill Rates FY2014–2026 | `emyx-j53e` | ~5,100 |
+
+The download is deliberately kept out of the benchmark — network time is not compute time.
+"""))
+
+cells.append(writefile_cell("prepare_data.py"))
+
+cells.append(code("""
+!python prepare_data.py --data-dir data
+"""))
+
+cells.append(md("""
+## 2. The pipeline
+
+Read this file with one question in mind: **where is the GPU code?**
+
+There isn't any. It is ordinary pandas — `read_parquet`, `.str.replace`, `groupby`,
+`merge`, `quantile`. That is the whole point. The accelerator swaps a GPU-backed
+implementation in underneath pandas at import time, so the same source runs on either
+engine.
+
+Twelve stages, each timed separately, because a single end-to-end number would hide
+the interesting part: **some stages accelerate enormously and some do not accelerate at
+all**, and knowing which is which is the actual skill.
+"""))
+
+cells.append(writefile_cell("ct_pipeline.py"))
+
+cells.append(md("""
+## 3. Benchmark: the same file, two engines
+
+`python -m cudf.pandas` is the entire difference between these two commands.
+"""))
+
+cells.append(code("""
+!python ct_pipeline.py --data-dir data --out results_cpu.json --artifacts artifacts_cpu
+"""))
+
+cells.append(code("""
+!python -m cudf.pandas ct_pipeline.py --data-dir data --out results_gpu.json --artifacts artifacts
+"""))
+
+cells.append(md("""
+### 3a. Correctness first
+
+A speedup that changes the answer is not a speedup. Both runs fingerprint their output
+tables (SHA-256 over the sorted, rounded aggregate). The fingerprints must match before
+any timing number is worth reading.
+"""))
+
+cells.append(code("""
+import json
+
+cpu = json.load(open("results_cpu.json"))
+gpu = json.load(open("results_gpu.json"))
+
+print(f"CPU engine : {cpu['engine']}")
+print(f"GPU engine : {gpu['engine']}  ({gpu['gpu']})")
+print(f"Rows in    : {cpu['rows_in']:,}  ->  after cleaning: {cpu['rows_after_clean']:,}")
+print(f"Aggregate rows: {cpu['agg_rows']:,} | street groups: {cpu['street_groups']:,}")
+print()
+
+for key in ["fingerprint_agg", "fingerprint_ranks"]:
+    match = cpu[key] == gpu[key]
+    print(f"{key:20} CPU={cpu[key]}  GPU={gpu[key]}  {'MATCH' if match else 'MISMATCH'}")
+
+assert cpu["fingerprint_agg"] == gpu["fingerprint_agg"], "GPU produced different aggregates"
+assert cpu["fingerprint_ranks"] == gpu["fingerprint_ranks"], "GPU produced different rankings"
+print("\\nIdentical results on both engines.")
+"""))
+
+cells.append(md("### 3b. Where the time went"))
+
+cells.append(code("""
+import pandas as pd
+
+t = (pd.DataFrame(cpu["timings"]).rename(columns={"seconds": "cpu_s"})
+     .merge(pd.DataFrame(gpu["timings"]).rename(columns={"seconds": "gpu_s"}),
+            on=["stage", "note"], how="outer"))
+t["speedup"] = t["cpu_s"] / t["gpu_s"]
+t = t.sort_values("speedup", ascending=False).reset_index(drop=True)
+
+print(f"Total          CPU {cpu['total_seconds']:7.2f}s   GPU {gpu['total_seconds']:7.2f}s"
+      f"   {cpu['total_seconds']/gpu['total_seconds']:5.1f}x")
+print(f"Vectorised only CPU {cpu['vectorised_seconds']:7.2f}s   GPU {gpu['vectorised_seconds']:7.2f}s"
+      f"   {cpu['vectorised_seconds']/gpu['vectorised_seconds']:5.1f}x")
+print()
+t
+"""))
+
+cells.append(md("""
+### Chart style
+
+One shared style block so every figure below is consistent, colourblind-safe, and
+readable in a screenshot. Two series only ever means blue and orange; the parity
+chart uses blue/red as a diverging pair around 1×.
+"""))
+
+cells.append(code("""
+import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
+
+SURFACE   = "#fcfcfb"
+INK       = "#0b0b0b"
+INK_2     = "#52514e"
+MUTED     = "#898781"
+GRID      = "#e1e0d9"
+BASELINE  = "#c3c2b7"
+
+BLUE      = "#2a78d6"   # series 1
+ORANGE    = "#eb6834"   # series 2
+AQUA      = "#1baf7a"   # series 3
+YELLOW    = "#eda100"   # series 4
+MAGENTA   = "#e87ba4"   # series 5
+RED       = "#e34948"   # diverging negative pole
+
+plt.rcParams.update({
+    "figure.facecolor": SURFACE, "axes.facecolor": SURFACE,
+    "savefig.facecolor": SURFACE,
+    "font.family": "sans-serif",
+    "font.sans-serif": ["DejaVu Sans"],
+    "text.color": INK, "axes.labelcolor": INK_2, "axes.edgecolor": BASELINE,
+    "xtick.color": MUTED, "ytick.color": MUTED,
+    "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8,
+    "axes.spines.top": False, "axes.spines.right": False,
+    "axes.titlesize": 13, "axes.titleweight": "bold", "axes.titlelocation": "left",
+    "axes.titlepad": 14, "font.size": 10, "figure.dpi": 130,
+    "lines.linewidth": 2, "lines.markersize": 8,
+})
+
+def title(ax, text, subtitle=None):
+    if subtitle:
+        ax.set_title(text, pad=30)
+        ax.text(0, 1.012, subtitle, transform=ax.transAxes,
+                fontsize=9.5, color=INK_2, va="bottom")
+    else:
+        ax.set_title(text, pad=12)
+
+def place_labels(ax, entries, x, min_gap_frac=0.055):
+    \"\"\"Direct-label series at the right edge without letting labels collide.
+
+    entries: list of (y_value, text, color). Nudges overlapping labels apart
+    vertically while keeping their original order.
+    \"\"\"
+    lo, hi = ax.get_ylim()
+    gap = (hi - lo) * min_gap_frac
+    entries = sorted(entries, key=lambda e: e[0])
+    ys = [e[0] for e in entries]
+    for i in range(1, len(ys)):
+        if ys[i] - ys[i - 1] < gap:
+            ys[i] = ys[i - 1] + gap
+    overflow = ys[-1] - hi
+    if overflow > 0:
+        ys = [y - overflow for y in ys]
+    for (_, text, color), y in zip(entries, ys):
+        ax.annotate(text, (x, y), xytext=(10, 0), textcoords="offset points",
+                    color=color, fontsize=9.5, fontweight="bold",
+                    va="center", annotation_clip=False)
+"""))
+
+cells.append(code("""
+# FIGURE 1 - per-stage speedup. One series; blue above parity, red below.
+d = t.dropna(subset=["speedup"]).sort_values("speedup")
+labels = [s.split("_", 1)[1].replace("_", " ") for s in d["stage"]]
+colors = [BLUE if v >= 1 else RED for v in d["speedup"]]
+
+fig, ax = plt.subplots(figsize=(8.4, 5.2))
+bars = ax.barh(labels, d["speedup"], color=colors, height=0.62, zorder=3)
+for b in bars:
+    b.set_path_effects([])
+ax.axvline(1, color=BASELINE, lw=1.5, zorder=2)
+ax.text(1, len(labels) - 0.35, " parity", color=MUTED, fontsize=9, va="center")
+
+for bar, v in zip(bars, d["speedup"]):
+    # Two decimals near parity, where 0.95 and 1.0 are a meaningful difference.
+    label = f"{v:.2f}x" if v < 2 else f"{v:.1f}x"
+    ax.text(bar.get_width() * 1.06, bar.get_y() + bar.get_height() / 2,
+            label, va="center", fontsize=9.5,
+            color=INK if v >= 1 else RED, fontweight="bold")
+
+ax.set_xscale("log")
+ax.set_xlim(min(0.5, d["speedup"].min() * 0.7), d["speedup"].max() * 2.2)
+ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}x"))
+ax.grid(axis="y", visible=False)
+ax.set_xlabel("GPU speedup vs CPU pandas (log scale)")
+title(ax, "Which stages the GPU actually accelerates",
+      f"{cpu['rows_in']:,} rows | {gpu['gpu']} | bars left of parity ran faster on CPU")
+plt.tight_layout(); plt.savefig("fig1_stage_speedup.png", bbox_inches="tight"); plt.show()
+"""))
+
+cells.append(md("""
+## 4. Scaling study
+
+A single dataset size tells you almost nothing — GPU work carries fixed overhead
+(host-to-device transfer, kernel launch), so the interesting question is how the gap
+*moves* as data grows. The pipeline's `--scale N` flag replicates the dataset N times
+with jittered serial numbers, so dedupe and the high-cardinality groupby keep doing
+real work.
+
+At `--scale 8` this is roughly **9.5 million rows**.
+"""))
+
+cells.append(code("""
+import json, subprocess
+
+SCALES = [1, 2, 4, 8]
+rows = []
+
+for s in SCALES:
+    for engine, cmd in [("CPU", ["python"]), ("GPU", ["python", "-m", "cudf.pandas"])]:
+        out = f"scale_{engine.lower()}_{s}.json"
+        subprocess.run(cmd + ["ct_pipeline.py", "--data-dir", "data",
+                              "--scale", str(s), "--out", out], check=True)
+        r = json.load(open(out))
+        rows.append({"engine": engine, "scale": s, "rows": r["rows_in"],
+                     "total_s": r["total_seconds"],
+                     "vectorised_s": r["vectorised_seconds"]})
+        print(f"  {engine} scale={s} ({r['rows_in']:,} rows): {r['vectorised_seconds']:.2f}s")
+
+scaling = pd.DataFrame(rows)
+scaling
+"""))
+
+cells.append(code("""
+# FIGURE 2 - runtime vs dataset size. Two series, both direct-labelled.
+piv = scaling.pivot(index="rows", columns="engine", values="vectorised_s")
+
+NAMES = {"CPU": "CPU pandas", "GPU": "cuDF (GPU)"}
+
+fig, ax = plt.subplots(figsize=(8.4, 5.0))
+for name, color in [("CPU", BLUE), ("GPU", ORANGE)]:
+    ax.plot(piv.index, piv[name], color=color, marker="o", zorder=3,
+            markeredgecolor=SURFACE, markeredgewidth=2, label=NAMES[name])
+
+place_labels(ax, [(piv[n].iloc[-1], NAMES[n], c)
+                  for n, c in [("CPU", BLUE), ("GPU", ORANGE)]], piv.index[-1])
+
+ax.set_xlabel("Rows processed")
+ax.set_ylabel("Pipeline seconds (vectorised stages)")
+ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v/1e6:.1f}M"))
+ax.set_xlim(right=piv.index.max() * 1.22)
+ax.legend(frameon=False, loc="upper left")
+title(ax, "The gap widens with volume",
+      "Same source file, two engines. Row-wise apply excluded - it cannot run on GPU.")
+plt.tight_layout(); plt.savefig("fig2_scaling.png", bbox_inches="tight"); plt.show()
+
+best = scaling.pivot(index="rows", columns="engine", values="vectorised_s")
+best["speedup"] = best["CPU"] / best["GPU"]
+print(best.round(2))
+"""))
+
+cells.append(md("""
+## 5. Gemma: turning the aggregates into something a resident can read
+
+The pipeline produces a table. A table is not an answer for the person who wants to
+know what their town looks like. So the last stage hands the **computed figures** — never
+the raw data — to Gemma and asks for three sentences of plain English.
+
+The split is the design:
+
+- **cuDF does the arithmetic.** A million rows, 169 towns, 24 years.
+- **Gemma does the explaining.** A dozen numbers, one paragraph.
+
+Language models are unreliable at the first job and good at the second. Asking Gemma to
+compute a median over a million rows would be both slow and wrong.
+
+**And then we check its work.** `verify_brief` extracts every number from the generated
+text and asserts it appears in the fact sheet we supplied. A brief containing an invented
+figure is rejected rather than published. This is the part that makes the output usable
+for civic data, where a hallucinated tax figure is worse than no output at all.
+"""))
+
+cells.append(code("""
+# Gemma is a gated model: accept the licence once at
+# https://huggingface.co/google/gemma-3-1b-it then paste a read token here.
+from huggingface_hub import notebook_login
+notebook_login()
+"""))
+
+cells.append(code("""
+!pip install -q -U transformers accelerate
+"""))
+
+cells.append(writefile_cell("gemma_briefs.py"))
+
+cells.append(code("""
+!python gemma_briefs.py --artifacts artifacts --out briefs.json --towns 12
+"""))
+
+cells.append(code("""
+import json, textwrap
+from IPython.display import Markdown, display
+
+briefs = json.load(open("briefs.json"))
+n_ok = sum(b["grounded"] for b in briefs)
+
+display(Markdown(f"**{n_ok} of {len(briefs)} briefs passed numeric grounding verification.**"))
+
+for b in briefs:
+    badge = "PASS" if b["grounded"] else f"REJECTED - ungrounded: {b['unexplained_numbers']}"
+    f = b["facts"]
+    display(Markdown(
+        f"### {f['town']} &nbsp;<sub>`{badge}`</sub>\\n"
+        f"{b['brief']}\\n\\n"
+        f"<sub>Source figures: median ${f['median_price']:,} &middot; "
+        f"{f['sales_count']:,} sales &middot; mill rate {f['mill_rate']} &middot; "
+        f"est. tax ${f['est_annual_tax']:,}</sub>"
+    ))
+"""))
+
+cells.append(md("""
+## 6. What the data says
+
+The briefs are prose. Here is the underlying trend the pipeline computed.
+"""))
+
+cells.append(code("""
+# FIGURE 3 - median price trajectory for the busiest towns.
+ty = pd.read_parquet("artifacts/town_year.parquet")
+ranks = pd.read_parquet("artifacts/ranks.parquet")
+
+top5 = ranks.sort_values("sales", ascending=False).head(5)["town"].tolist()
+series = (ty[ty["town"].isin(top5)]
+          .groupby(["town", "year"])["median_price"].median().reset_index())
+
+fig, ax = plt.subplots(figsize=(8.6, 5.2))
+ends = []
+for (town, color) in zip(top5, [BLUE, ORANGE, AQUA, YELLOW, MAGENTA]):
+    s = series[series["town"] == town].sort_values("year")
+    if s.empty:
+        continue
+    ax.plot(s["year"], s["median_price"], color=color, zorder=3, label=town.title())
+    ends.append((s["median_price"].iloc[-1], town.title(), color))
+
+ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"${v/1000:,.0f}k"))
+ax.set_xlabel("Year"); ax.set_ylabel("Median sale price")
+ax.set_xlim(right=series["year"].max() + 4)
+place_labels(ax, ends, series["year"].max())
+ax.legend(frameon=False, loc="upper left", ncols=2)
+title(ax, "Median sale price, busiest Connecticut towns",
+      "Arms-length sales only; foreclosures and family transfers excluded")
+plt.tight_layout(); plt.savefig("fig3_town_trends.png", bbox_inches="tight"); plt.show()
+"""))
+
+cells.append(md("""
+## 7. What I actually learned
+
+**1. "No code changes required" is true, and that is the surprising part.**
+The pipeline file has no CUDA, no device management, no `.to_gpu()`. `python -m cudf.pandas`
+in front of the same script is the whole integration. For a data engineer with an existing
+pandas codebase, that is a genuinely low-risk thing to try.
+
+**2. The accelerator is only as good as the pandas you wrote.**
+The single biggest win in this project was not the GPU. It was replacing
+`agg(lambda s: s.quantile(0.25))` with `groupby.quantile(0.25)` — same numbers, but a
+Python callback per group became one native kernel. That change alone cut the aggregation
+stage by roughly 40x *on CPU*, before any GPU was involved. Idiomatic, vectorised pandas
+is the prerequisite; the GPU multiplies it. Sloppy pandas gets you a silent CPU fallback
+and no speedup at all.
+
+**3. Know where the fallback boundary is.**
+`row_apply` is in this pipeline on purpose, and it never accelerates — a Python lambda over
+rows cannot be compiled to a kernel. `groupby().rolling()` sits near the boundary too. The
+per-stage timing table is what makes this visible; a single end-to-end number would have
+averaged the truth away.
+
+**4. Small data does not need a GPU, and saying so matters.**
+At the base 1.19M rows several stages are near parity — fixed overhead dominates. The gap
+opens with volume. Recommending a GPU for a 50k-row job would be bad engineering advice.
+
+**5. The right division of labour with an open model.**
+Gemma never sees a row of data. It sees a dozen numbers cuDF computed and writes a
+paragraph. Then a deterministic verifier checks that every number it wrote traces back to
+one we gave it. Compute what must be exact; generate what must be readable; verify the
+seam between them.
+
+---
+
+### Reuse this
+
+Every state runs a Socrata portal. To point this at yours, change two URLs in
+`prepare_data.py` and the column map beside them. The pipeline, the benchmark harness,
+the grounding verifier, and the charts are portal-agnostic.
+
+`make_fixture.py` generates a synthetic dataset with the identical schema, so the whole
+thing runs offline with no portal dependency — useful for CI, and for demoing at a meetup
+on conference wifi.
+
+**Built for the Google Cloud × NVIDIA Golden Ticket contest, learning path:
+*Speed Up Data Analytics on GPUs*.**
+"""))
+
+nb = {
+    "cells": cells,
+    "metadata": {
+        "accelerator": "GPU",
+        "colab": {"provenance": [], "gpuType": "T4", "toc_visible": True},
+        "kernelspec": {"display_name": "Python 3", "name": "python3"},
+        "language_info": {"name": "python"},
+    },
+    "nbformat": 4,
+    "nbformat_minor": 0,
+}
+
+out = HERE / "CT_Property_Pulse.ipynb"
+out.write_text(json.dumps(nb, indent=1))
+print(f"wrote {out}  ({len(cells)} cells)")

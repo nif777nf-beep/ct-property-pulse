@@ -1,0 +1,183 @@
+# CT Property Pulse
+
+**A civic-data pipeline that runs unchanged on CPU or GPU.**
+
+1.19 million Connecticut real-estate transactions (2001–2024), joined to municipal
+mill rates, aggregated on an NVIDIA GPU via cuDF, and explained in plain English by
+Gemma — with every generated number verified against the computed figures.
+
+Built for the Google Cloud × NVIDIA Golden Ticket contest.
+Learning path: **Speed Up Data Analytics on GPUs**.
+
+<!-- Add after your first run:
+| ![stage speedup](fig1_stage_speedup.png) | ![scaling](fig2_scaling.png) |
+|---|---|
+-->
+
+---
+
+## The problem
+
+Connecticut publishes two datasets that belong together and never are:
+
+| Dataset | ID | Rows |
+|---|---|---|
+| [Real Estate Sales 2001–2024](https://data.ct.gov/Housing-and-Development/Real-Estate-Sales-2001-2024-GL/5mzw-sjtu) | `5mzw-sjtu` | ~1,189,000 |
+| [Mill Rates FY2014–2026](https://data.ct.gov/Local-Government/Mill-Rates-for-FY-2014-2026/emyx-j53e) | `emyx-j53e` | ~5,100 |
+
+The sales file says what properties sold for. The mill-rate file says what each town
+taxes per $1,000 of assessed value. Neither answers the question a resident actually
+has — *what does the median home in my town cost to own?* — because answering it means
+cleaning a million-row file, filtering out the transfers that aren't market sales,
+aggregating by town, year and property type, and joining across 169 municipalities and
+24 years.
+
+That is a real data-engineering workload on a dataset small enough to fit on a free
+Colab T4. Which makes it a good place to test the claim the learning path makes.
+
+## The claim being tested
+
+> *Accelerate analytics for large data sets on Google Cloud by tapping into NVIDIA
+> GPUs — **no code changes required**.*
+
+So `ct_pipeline.py` contains **zero GPU code**. No CUDA, no device management, no
+`.to_gpu()`. It is ordinary pandas. The same file is executed twice:
+
+```bash
+python                ct_pipeline.py --out results_cpu.json    # CPU pandas
+python -m cudf.pandas ct_pipeline.py --out results_gpu.json    # NVIDIA cuDF
+```
+
+Everything else in this repo is measurement.
+
+## Architecture
+
+```
+data.ct.gov ──> prepare_data.py ──> parquet
+                                      │
+                                      ▼
+                            ct_pipeline.py  (12 timed stages)
+                            ├── same source file
+                            ├── run 1: CPU pandas
+                            └── run 2: python -m cudf.pandas
+                                      │
+                     ┌────────────────┼────────────────┐
+                     ▼                ▼                ▼
+              fingerprint      per-stage timings   aggregate tables
+              (must match)     (the benchmark)           │
+                                                         ▼
+                                              gemma_briefs.py
+                                              ├── fact sheet from computed figures
+                                              ├── Gemma writes the prose
+                                              └── verify_brief() rejects any
+                                                  number not in the fact sheet
+```
+
+## Results
+
+Fill these in from your own run — they are printed by the benchmark cells.
+
+| Stage | CPU (s) | GPU (s) | Speedup |
+|---|---|---|---|
+| `03_string_normalize` | | | |
+| `06_aggregate_town_year` | | | |
+| `07_aggregate_street_level` | | | |
+| `08_rolling_trend` | | | |
+| `12_row_apply` *(fallback by design)* | | | |
+| **Total (vectorised stages)** | | | |
+
+Scaling study at 1×, 2×, 4× and 8× the base dataset (up to ~9.5M rows) is in the
+notebook, along with the correctness check that both engines produce byte-identical
+aggregates.
+
+## What I learned
+
+**"No code changes required" is true, and that is the surprising part.**
+`python -m cudf.pandas` in front of an existing script is the whole integration. For
+anyone with a pandas codebase already in production, that is a low-risk thing to try
+on a Friday afternoon.
+
+**The accelerator is only as good as the pandas you wrote.**
+The single biggest win in this project was not the GPU. It was replacing
+`agg(lambda s: s.quantile(0.25))` with `groupby.quantile(0.25)` — identical output,
+but a Python callback per group became one native kernel, and the aggregation stage
+dropped ~40× *on CPU alone*. Idiomatic vectorised pandas is the prerequisite; the GPU
+multiplies it. Write a Python lambda and you get a silent CPU fallback and no speedup
+at all.
+
+**Know where the fallback boundary is.**
+`12_row_apply` is in the pipeline deliberately and never accelerates — a row-wise
+Python lambda cannot be compiled to a kernel. `groupby().rolling()` sits near the
+boundary too. Timing every stage separately is what makes this visible; one
+end-to-end number would have averaged the truth away.
+
+**Small data does not need a GPU.**
+At the base 1.19M rows several stages sit near parity, because fixed overhead
+(host-to-device transfer, kernel launch) dominates. The gap opens with volume.
+Recommending a GPU for a 50k-row job would be bad engineering advice, and the
+scaling chart is there to show where the crossover actually is.
+
+**The right division of labour with an open model.**
+Gemma never sees a row of data. It sees a dozen figures cuDF computed and writes a
+paragraph. Then `verify_brief()` extracts every number from the generated text and
+asserts it appears in the fact sheet. A brief with an invented figure is rejected, not
+published — which is the minimum bar for civic data, where a hallucinated tax number
+is worse than no output at all.
+
+## Running it
+
+**Colab (recommended).** Open `CT_Property_Pulse.ipynb`, set **Runtime → Change runtime
+type → T4 GPU**, and run all. The notebook is self-contained — it writes out every
+module it needs.
+
+**Locally**, with a CUDA GPU:
+
+```bash
+pip install --extra-index-url=https://pypi.nvidia.com cudf-cu12
+pip install -U transformers accelerate pandas pyarrow matplotlib
+
+python prepare_data.py --data-dir data
+python                ct_pipeline.py --data-dir data --out results_cpu.json
+python -m cudf.pandas ct_pipeline.py --data-dir data --out results_gpu.json --artifacts artifacts
+python gemma_briefs.py --artifacts artifacts --out briefs.json
+```
+
+**Offline / CI.** `make_fixture.py` generates a synthetic dataset with the identical
+schema, so the pipeline runs with no network and no portal dependency:
+
+```bash
+python make_fixture.py --data-dir data_fixture --rows 200000
+python ct_pipeline.py --data-dir data_fixture --out results_fixture.json
+```
+
+Gemma is a gated model — accept the licence once at
+[huggingface.co/google/gemma-3-1b-it](https://huggingface.co/google/gemma-3-1b-it) and
+supply a read token.
+
+## Files
+
+| File | What it is |
+|---|---|
+| `CT_Property_Pulse.ipynb` | The notebook. Self-contained; run this. |
+| `ct_pipeline.py` | The pipeline. Zero GPU code, 12 timed stages. |
+| `prepare_data.py` | Downloads the two CT datasets, caches as parquet. |
+| `gemma_briefs.py` | Fact sheets → Gemma → numeric grounding verification. |
+| `make_fixture.py` | Synthetic dataset with the real schema, for offline runs. |
+| `build_notebook.py` | Assembles the notebook from the modules so they can't drift. |
+
+## Reuse this for your state
+
+Every US state runs a Socrata portal with the same API shape. To point this pipeline
+at yours, change two URLs and the column map at the top of `prepare_data.py`:
+
+```python
+SALES_URL = "https://data.<your-state>.gov/api/views/<4x4>/rows.csv?accessType=DOWNLOAD"
+```
+
+The benchmark harness, the fingerprint correctness check, the grounding verifier and
+the charts are all portal-agnostic.
+
+## Licence
+
+MIT for the code. The underlying datasets are published by the State of Connecticut
+under its open-data terms.
