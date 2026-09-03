@@ -17,6 +17,10 @@ Learning path: **Speed Up Data Analytics on GPUs**.
 
 <!-- FIGURES:END -->
 
+**Just want to see it run?** [`CT_Property_Pulse_executed_L4.ipynb`](CT_Property_Pulse_executed_L4.ipynb)
+is the notebook as executed on an NVIDIA L4 — every cell with its real output, the
+timings, the correctness check, the charts and the generated briefs. Nothing to install.
+
 ---
 
 ## The problem
@@ -122,6 +126,18 @@ hash over rounded values reports "different" about numbers that agree to every p
 digit. So the fingerprint covers structure — keys, row counts, integer columns — and
 `compare_artifacts.py` compares the floats to a stated tolerance and reports the worst
 deviation as a number.
+
+## What the data says
+
+![Median sale price, busiest Connecticut towns, 2015-2024](fig3_town_trends.png)
+
+Arms-length sales only — foreclosures and family transfers are filtered out, which is
+most of what makes a naive read of this dataset wrong.
+
+The question this started with: the median West Hartford home sold for **$564,100** in
+2024, up 54% in five years, on a 44.78 mill rate — about **$17,680 a year** in property
+tax, or 3.13% of the sale price. Gemma writes one of these for each of the twelve
+busiest towns; every figure in every brief is computed by the pipeline, and checked.
 
 ## What I learned
 
@@ -262,12 +278,14 @@ supply a read token.
 |---|---|
 | `CT_Property_Pulse.ipynb` | The notebook. Self-contained; run this. |
 | `CT_Property_Pulse_Enterprise.ipynb` | Colab Enterprise variant: adds the `cudf.pandas` profilers, a GCS round-trip, and cleanup. |
+| `CT_Property_Pulse_executed_L4.ipynb` | The Enterprise notebook **as executed on an L4**, outputs intact. Read this to see the results without running anything. |
 | `gcp_run.sh` | Provision an L4, run the notebook headlessly, retrieve results. All from the terminal. |
+| `gcp_status.sh` | Check, watch and retrieve a running execution. Submitting and collecting are separate on purpose. |
 | `gcp_teardown.sh` | Remove everything `gcp_run.sh` created. |
-| `fill_readme.py` | Writes the results table above from real benchmark JSON. |
+| `fill_readme.py` | Writes the results table, the scaling table and the figure captions above from real benchmark JSON. |
 | `ct_pipeline.py` | The pipeline. Zero GPU code, 12 timed stages. |
 | `prepare_data.py` | Downloads the two CT datasets, caches as parquet. |
-| `gemma_briefs.py` | Fact sheets → Gemma → numeric grounding verification. |
+| `gemma_briefs.py` | Fact sheets → Gemma → verification of values *and* units. `--selftest` exercises both. |
 | `make_fixture.py` | Synthetic dataset with the real schema, for offline runs. |
 | `build_notebook.py` | Assembles the notebook from the modules so they can't drift. |
 
