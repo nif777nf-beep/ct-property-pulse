@@ -75,20 +75,20 @@ data.ct.gov ──> prepare_data.py ──> parquet
 
 ## Results
 
-Fill these in from your own run — they are printed by the benchmark cells.
+<!-- RESULTS:START -->
 
-| Stage | CPU (s) | GPU (s) | Speedup |
-|---|---|---|---|
-| `03_string_normalize` | | | |
-| `06_aggregate_town_year` | | | |
-| `07_aggregate_street_level` | | | |
-| `08_rolling_trend` | | | |
-| `12_row_apply` *(fallback by design)* | | | |
-| **Total (vectorised stages)** | | | |
+*Not yet run.* Generate this table from a real benchmark — never by hand:
 
-Scaling study at 1×, 2×, 4× and 8× the base dataset (up to ~9.5M rows) is in the
-notebook, along with the correctness check that both engines produce byte-identical
-aggregates.
+```bash
+python                ct_pipeline.py --data-dir data --out results_cpu.json
+python -m cudf.pandas ct_pipeline.py --data-dir data --out results_gpu.json --artifacts artifacts
+python fill_readme.py
+```
+
+<!-- RESULTS:END -->
+
+The correctness check — both engines fingerprinting to identical aggregates — runs
+before any timing is reported, in the notebook and in `fill_readme.py` alike.
 
 ## What I learned
 
@@ -142,6 +142,22 @@ python -m cudf.pandas ct_pipeline.py --data-dir data --out results_gpu.json --ar
 python gemma_briefs.py --artifacts artifacts --out briefs.json
 ```
 
+**On Google Cloud, from the terminal.** No console clicking. This uses Colab Enterprise
+*notebook executions*: an L4 is provisioned, the notebook runs to completion, results are
+written to GCS, and the runtime tears itself down — so there is no idle clock to forget
+about.
+
+```bash
+gcloud auth login && gcloud config set project YOUR_PROJECT
+./gcp_run.sh --dry-run      # inspect the plan
+./gcp_run.sh                # provision, run, retrieve
+python fill_readme.py --results-dir gcp_results/<timestamp>
+./gcp_teardown.sh           # remove template + secret
+```
+
+Requires `GPUS_ALL_REGIONS` and `NVIDIA_L4_GPUS` quota of at least 1 — both default to 0
+on a new project, even a paid one, and must be requested explicitly.
+
 **Offline / CI.** `make_fixture.py` generates a synthetic dataset with the identical
 schema, so the pipeline runs with no network and no portal dependency:
 
@@ -159,6 +175,10 @@ supply a read token.
 | File | What it is |
 |---|---|
 | `CT_Property_Pulse.ipynb` | The notebook. Self-contained; run this. |
+| `CT_Property_Pulse_Enterprise.ipynb` | Colab Enterprise variant: adds the `cudf.pandas` profilers, a GCS round-trip, and cleanup. |
+| `gcp_run.sh` | Provision an L4, run the notebook headlessly, retrieve results. All from the terminal. |
+| `gcp_teardown.sh` | Remove everything `gcp_run.sh` created. |
+| `fill_readme.py` | Writes the results table above from real benchmark JSON. |
 | `ct_pipeline.py` | The pipeline. Zero GPU code, 12 timed stages. |
 | `prepare_data.py` | Downloads the two CT datasets, caches as parquet. |
 | `gemma_briefs.py` | Fact sheets → Gemma → numeric grounding verification. |

@@ -34,7 +34,13 @@ warn() { printf '  \033[33m! %s\033[0m\n' "$*"; }
 ok()   { printf '  \033[32m+ %s\033[0m\n' "$*"; }
 
 run() {
-  if [[ $DRY_RUN -eq 1 ]]; then printf '  [dry-run] %s\n' "$*"; else "$@"; fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    # Quote each argument so the printed line is actually copy-pasteable
+    # (display names contain spaces and parentheses).
+    printf '  [dry-run]'; printf ' %q' "$@"; printf '\n'
+  else
+    "$@"
+  fi
 }
 
 # Every read-only probe goes through here: stdin closed so nothing can block,
@@ -190,10 +196,22 @@ run gcloud colab executions create \
 say "Fetching results to ./gcp_results/${STAMP}"
 run mkdir -p "gcp_results/${STAMP}"
 if [[ $DRY_RUN -eq 0 ]]; then
-  gcloud storage cp -r "${OUT_URI}/*" "gcp_results/${STAMP}/" \
-    || warn "nothing to copy - check: gcloud colab executions list --region=$REGION"
+  # Two places: the execution service writes the executed notebook under runs/,
+  # and the notebook's own section 10 writes the benchmark JSON and figures
+  # under outputs/. fill_readme.py needs the second.
+  gcloud storage cp -r "${OUT_URI}/*" "gcp_results/${STAMP}/" 2>/dev/null \
+    || warn "no executed notebook yet - gcloud colab executions list --region=$REGION"
+  gcloud storage cp -r "gs://${BUCKET}/outputs/*" "gcp_results/${STAMP}/" 2>/dev/null \
+    || warn "no outputs/ - did the notebook reach section 10?"
+
+  if [[ -f "gcp_results/${STAMP}/results_gpu.json" ]]; then
+    ok "benchmark results retrieved"
+  else
+    warn "results_gpu.json missing - fill_readme.py will have nothing to read"
+  fi
 else
   printf '  [dry-run] gcloud storage cp -r %s/* gcp_results/%s/\n' "$OUT_URI" "$STAMP"
+  printf '  [dry-run] gcloud storage cp -r gs://%s/outputs/* gcp_results/%s/\n' "$BUCKET" "$STAMP"
 fi
 
 cat <<EOF
