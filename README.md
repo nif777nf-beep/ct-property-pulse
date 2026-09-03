@@ -9,10 +9,13 @@ Gemma — with every generated number verified against the computed figures.
 Built for the Google Cloud × NVIDIA Golden Ticket contest.
 Learning path: **Speed Up Data Analytics on GPUs**.
 
-<!-- Add after your first run:
-| ![stage speedup](fig1_stage_speedup.png) | ![scaling](fig2_scaling.png) |
+<!-- FIGURES:START -->
+
+| ![Per-stage CPU vs GPU speedup on an NVIDIA L4](fig1_stage_speedup.png) | ![Speedup against row count](fig2_scaling.png) |
 |---|---|
--->
+| Per stage: 44.0× where it vectorises, 0.03× where it does not. | The gap widens with row count — 6.7× at 1.2M, 16.4× at 4.8M. |
+
+<!-- FIGURES:END -->
 
 ---
 
@@ -79,31 +82,46 @@ data.ct.gov ──> prepare_data.py ──> parquet
 
 **Hardware:** NVIDIA L4 &nbsp;|&nbsp; **Rows in:** 1,188,997 &nbsp;|&nbsp; **After cleaning:** 1,174,232 &nbsp;|&nbsp; **Street groups:** 62,694
 
-Result fingerprints matched across engines (`0daa0d9103cc9198`), so both produced identical aggregates.
+Result fingerprints matched across engines (`a30c81e53f704083`): same keys, same row counts, same integer columns. Values are checked separately by `compare_artifacts.py`, which compares keys, integer columns and NaN patterns exactly and floats to `rtol=1e-9`; this run passed.
 
 | Stage | CPU (s) | GPU (s) | Speedup |
 |---|---:|---:|---:|
-| `string normalize` | 6.33 | 0.15 | **41.90×** |
-| `dedupe` | 0.88 | 0.06 | **14.33×** |
-| `aggregate street level` <br><sub>high-cardinality groupby</sub> | 0.63 | 0.11 | **5.66×** |
-| `aggregate town year` | 0.50 | 0.24 | **2.06×** |
-| `rolling trend` <br><sub>groupby.rolling - may fall back</sub> | 0.29 | 0.15 | **2.01×** |
-| `load` | 0.75 | 0.42 | **1.77×** |
-| `clean types` | 0.45 | 0.33 | **1.37×** |
-| `feature engineer` | 0.23 | 0.48 | **0.48×** ⚠️ |
-| `join mill rates` | 0.02 | 0.07 | **0.23×** ⚠️ |
-| `row apply` <br><sub>known CPU fallback - by design</sub> | 0.35 | 2.20 | **0.16×** ⚠️ |
-| `rank towns` | 0.01 | 0.05 | **0.13×** ⚠️ |
-| `town similarity` | 0.02 | 0.64 | **0.03×** ⚠️ |
-| **Total** | **10.46** | **4.91** | **2.13×** |
-| **Total (vectorised only)** | **10.10** | **2.69** | **3.75×** |
+| `string normalize` | 6.24 | 0.14 | **44.03×** |
+| `dedupe` | 0.88 | 0.05 | **17.70×** |
+| `aggregate street level` <br><sub>high-cardinality groupby</sub> | 0.62 | 0.10 | **6.25×** |
+| `aggregate town year` | 0.50 | 0.21 | **2.40×** |
+| `rolling trend` <br><sub>groupby.rolling - may fall back</sub> | 0.29 | 0.14 | **2.12×** |
+| `load` | 0.72 | 0.38 | **1.90×** |
+| `clean types` | 0.44 | 0.29 | **1.53×** |
+| `feature engineer` | 0.23 | 0.44 | **0.52×** ⚠️ |
+| `join mill rates` | 0.01 | 0.05 | **0.29×** ⚠️ |
+| `row apply` <br><sub>known CPU fallback - by design</sub> | 0.35 | 2.10 | **0.17×** ⚠️ |
+| `rank towns` | 0.01 | 0.04 | **0.15×** ⚠️ |
+| `town similarity` | 0.02 | 0.62 | **0.03×** ⚠️ |
+| **Total** | **10.31** | **4.56** | **2.26×** |
+| **Total (vectorised only)** | **9.96** | **2.46** | **4.05×** |
 
 ⚠️ marks stages that ran *slower* on the GPU. `row_apply` is a row-wise Python lambda and cannot be compiled to a kernel - it is in the pipeline deliberately, to show where the boundary is.
 
+### Scaling study
+
+| Rows | CPU (s) | GPU (s) | Speedup |
+|---:|---:|---:|---:|
+| 1,188,997 | 10.07 | 1.50 | **6.71×** |
+| 2,377,994 | 19.92 | 1.76 | **11.33×** |
+| 4,755,988 | 40.22 | 2.45 | **16.42×** |
+
+Replicated from the base dataset; dedupe and the high-cardinality groupby still do real work at every scale.
+
 <!-- RESULTS:END -->
 
-The correctness check — both engines fingerprinting to identical aggregates — runs
-before any timing is reported, in the notebook and in `fill_readme.py` alike.
+The correctness check runs before any timing is reported, in the notebook and in
+`fill_readme.py` alike. It deliberately does *not* ask for bit-identical output:
+float64 addition is not associative, a GPU reduction sums in a different order, and a
+hash over rounded values reports "different" about numbers that agree to every printed
+digit. So the fingerprint covers structure — keys, row counts, integer columns — and
+`compare_artifacts.py` compares the floats to a stated tolerance and reports the worst
+deviation as a number.
 
 ## What I learned
 
@@ -134,10 +152,63 @@ scaling chart is there to show where the crossover actually is.
 
 **The right division of labour with an open model.**
 Gemma never sees a row of data. It sees a dozen figures cuDF computed and writes a
-paragraph. Then `verify_brief()` extracts every number from the generated text and
-asserts it appears in the fact sheet. A brief with an invented figure is rejected, not
-published — which is the minimum bar for civic data, where a hallucinated tax number
-is worse than no output at all.
+paragraph. Then `verify_brief()` checks the result. A brief that fails is rejected, not
+published — the minimum bar for civic data, where a wrong tax number is worse than no
+output at all.
+
+**Grounding every number is necessary and nowhere near sufficient — this was the
+finding I did not expect.**
+The first version of `verify_brief()` did what the phrase "numerically grounded" usually
+means: it pulled every number out of the generated text and asserted that we had supplied
+it. On the twelve briefs from run `20260903-125141` it passed nine and rejected three.
+Both numbers were wrong.
+
+The three rejections were false positives — all of them the year `2001`, which the prompt
+itself mentions and the fact sheet did not contain. Meanwhile the nine that passed
+included these:
+
+> "Property tax rates increased by 44.78%." — *West Hartford*
+> "Waterbury's property tax rate is 44.98%."
+> "The town's tax rate is 32.0%." — *Norwalk*
+
+44.78 is West Hartford's mill rate: dollars of tax per $1,000 of assessed value, about
+4.5%, and it did not increase by anything. Every figure in those sentences traces back to
+the fact sheet. Not one of them means what the sentence says it means. Gemma 3 1B was not
+hallucinating numbers — it was taking real ones and attaching them to the wrong concept,
+which a traceability check cannot see by construction.
+
+Two changes followed, and they generalise past this project:
+
+1. **Verify units, not just values.** Fact keys carry their type in the name
+   (`_pct`, `_price`, `_count`, `mill_rate`), so a figure written with a `%` that matches
+   only a dollar or mill-rate fact is a unit mismatch and is rejected. Replayed against
+   those same twelve briefs, this catches all four mill-rate-as-percentage errors —
+   three of which the first version had passed — and drops the false positives to zero.
+2. **Remove the ambiguity upstream.** A 1B model asked to relate a tax figure to a price
+   will reach for whichever percentage is nearest. So the fact sheet no longer offers a
+   choice: it supplies a pre-computed `effective_tax_pct`, labels the mill rate with its
+   unit and states that it is not a percentage, and names the five-year-ago price as the
+   starting point rather than a bare "median price in 2019" — which had produced briefs
+   saying prices "reached" the earlier, lower figure.
+
+`python gemma_briefs.py --selftest` exercises both layers against the real failing
+sentences — including the one that matters most, a *correctly* written mill rate
+("$44.98 per $1,000 of assessed value"), because the first draft of the unit rule
+rejected it. A mill rate really is denominated in dollars; the falsehood is calling it a
+percentage, not putting a dollar sign on it.
+
+**After both changes, the regenerated briefs pass 12 of 12**, and the share-of-price
+figure is right everywhere it appears — 1.9% in Stamford, 4.83% in Hartford, 0.84% in
+Greenwich. Replayed against the *old* briefs, the same verifier passes 8 of 12 and names
+all four mill-rate errors, three of which the first version had waved through, with no
+false positives.
+
+What neither layer catches is a false claim built from a correctly-united number. In the
+new set, Danbury's brief says "a significant increase of 73.5% occurred in home sales" —
+73.5% is the change in *price*, not in sales. Every figure is real and correctly united,
+and the sentence is still wrong. So: these briefs are checked for invented figures and
+for unit errors. That is two named things, not a guarantee, and I would not call them
+fact-checked.
 
 ## Running it
 

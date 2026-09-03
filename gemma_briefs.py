@@ -9,9 +9,23 @@ or a town council member can read.
 
 That split is deliberate. Language models are bad at arithmetic over a million
 rows and good at explaining a dozen numbers. So cuDF does the arithmetic and
-Gemma does the explaining - and then `verify_brief` checks that every number in
-the generated text traces back to a number we handed it. A brief that fails
-verification is rejected, not published.
+Gemma does the explaining - and then `verify_brief` checks the result.
+
+The verification has two layers, because the first one on its own is not enough
+and finding that out was the interesting part of this project:
+
+  1. *Traceability.* Every number in the brief must be a number we handed it.
+     This catches invented figures.
+  2. *Units.* A number written as a percentage must match a fact that IS a
+     percentage; a number written with a dollar sign must match a dollar fact.
+
+Layer 1 alone passed 9 of 12 briefs that were plainly wrong. Gemma 3 1B does not
+invent numbers - it takes real ones and attaches them to the wrong concept, most
+often reporting the mill rate (dollars per $1,000 of assessed value) as though it
+were a percentage of the sale price. Every figure traced; every sentence false.
+Layer 2 catches that class. Neither layer catches a wrong claim built from a
+correctly-united number, so the fact sheet is also written to remove the
+ambiguities the model kept falling into - see `format_prompt`.
 
     python gemma_briefs.py --artifacts artifacts --out briefs.json --towns 12
 """
@@ -26,6 +40,11 @@ import re
 import pandas as pd
 
 MODEL_ID = "google/gemma-3-1b-it"
+
+# The dataset starts in 2001 and the prompt says so, so it is a supplied figure
+# like any other. Left out of the fact sheet, it was the only thing the original
+# verifier ever rejected - three false positives and no true ones.
+DATA_START_YEAR = 2001
 
 SYSTEM_RULES = (
     "You write short, factual neighbourhood housing briefs for a local news site. "
@@ -82,7 +101,15 @@ def build_fact_sheets(artifacts_dir: str, n_towns: int = 12) -> "list[dict]":
             "mill_rate": round(float(c["mill_rate"]), 2),
             "est_annual_tax": int(round(c["est_annual_tax"], -1)),
             "assessment_ratio_pct": int(round(c["median_assess_ratio"] * 100)),
+            "data_start_year": DATA_START_YEAR,
         }
+
+        # Pre-computed so the model never has to derive it. Asked to relate a tax
+        # figure to a price, Gemma reached for whichever percentage was nearest -
+        # usually the assessment ratio or the mill rate. Hand it the real one.
+        if facts["median_price"]:
+            facts["effective_tax_pct"] = round(
+                facts["est_annual_tax"] / facts["median_price"] * 100, 2)
 
         if town in old.index:
             o = old.loc[town]
@@ -106,17 +133,32 @@ def format_prompt(facts: dict) -> str:
     lines.append(f"Median sale price: ${facts['median_price']:,}")
     lines.append(f"Number of arms-length sales: {facts['sales_count']:,}")
     if "five_year_change_pct" in facts:
+        # Spelled out as the STARTING point. Given "Median price in 2019", the
+        # model wrote that prices "reached $237,700 in 2019" - the direction of
+        # travel reversed.
         lines.append(
-            f"Median price in {facts['prior_year']}: ${facts['prior_median_price']:,}"
+            f"Median price five years earlier, in {facts['prior_year']} "
+            f"(the starting point, before the change below): "
+            f"${facts['prior_median_price']:,}"
         )
-        lines.append(f"Change over 5 years: {facts['five_year_change_pct']}%")
-    lines.append(f"Mill rate: {facts['mill_rate']}")
+        lines.append(
+            f"Change from {facts['prior_year']} to {facts['year']}: "
+            f"{facts['five_year_change_pct']}% (an increase if positive)"
+        )
+    # "Mill rate: 44.78" invited "the tax rate is 44.78%", which is off by 10x
+    # and simply false. Name the unit, and say what it is not.
+    lines.append(
+        f"Mill rate: {facts['mill_rate']} dollars of tax per $1,000 of assessed "
+        f"value. This is NOT a percentage and must not be written as one."
+    )
     lines.append(
         f"Estimated annual property tax on a median-priced home: ${facts['est_annual_tax']:,}"
     )
-    lines.append(
-        f"Town assessment as a share of sale price: {facts['assessment_ratio_pct']}%"
-    )
+    if "effective_tax_pct" in facts:
+        lines.append(
+            f"That tax as a share of the sale price: {facts['effective_tax_pct']}% "
+            f"(this is the only figure that is a share of the sale price)"
+        )
     if "busiest_street" in facts:
         lines.append(
             f"Busiest street by sales: {facts['busiest_street']} "
@@ -129,55 +171,127 @@ def format_prompt(facts: dict) -> str:
 # Grounding check
 # --------------------------------------------------------------------------
 
-_NUM = re.compile(r"-?\$?\d[\d,]*\.?\d*%?")
+# A number, with whatever marks it as a dollar amount or a percentage.
+_NUM = re.compile(r"(\$)?(\d[\d,]*(?:\.\d+)?)\s*(%|percent\b)?", re.I)
+
+# What kind of quantity each fact is. The verifier reads units off these names,
+# so a new fact key needs a home here or it falls through to "other" and is
+# accepted in any form.
+_USD_KEYS = {"median_price", "prior_median_price", "est_annual_tax"}
+_YEAR_KEYS = {"year", "prior_year", "data_start_year"}
 
 
-def _numeric_tokens(text: str) -> "set[str]":
-    out = set()
-    for m in _NUM.findall(text):
-        t = m.strip().lstrip("$").rstrip("%").replace(",", "")
-        t = t.rstrip(".")
-        if t:
-            out.add(t)
+def _unit_of(key: str) -> str:
+    if key in _YEAR_KEYS:
+        return "year"
+    if key == "mill_rate":
+        return "mill"          # dollars per $1,000 - emphatically not a percent
+    if key.endswith("_pct"):
+        return "pct"
+    if key in _USD_KEYS:
+        return "usd"
+    if key.endswith("_count") or key.endswith("_sales"):
+        return "count"
+    return "other"
+
+
+def _written_unit(dollar: str, pct: str) -> str:
+    if dollar:
+        return "usd"
+    if pct:
+        return "pct"
+    return "bare"
+
+
+def _compatible(written: str, fact_units: "set[str]") -> bool:
+    """Can a number written this way legitimately be this fact?
+
+    A bare number is fine as anything - "the mill rate is 44.78" is correct, and
+    so is "781 sales" or "in 2019". The marks are what carry a claim: writing a
+    mill rate as "44.78%" states something false about the world, and so does
+    putting a dollar sign on a percentage.
+    """
+    if written == "bare":
+        return True
+    if written == "usd":
+        # A mill rate is genuinely denominated in dollars - "$44.98 per $1,000 of
+        # assessed value" is the correct way to write one, and the first version
+        # of this rule rejected exactly that sentence. The falsehood is calling a
+        # mill rate a percentage, not putting a dollar sign on it.
+        return bool(fact_units & {"usd", "mill"})
+    if written == "pct":
+        return "pct" in fact_units
+    return True
+
+
+def _restatements(x: float) -> "list[str]":
+    """The ways a writer legitimately restates one figure."""
+    out = []
+    for val in (x, abs(x)):
+        out += [str(val), str(int(val)), f"{float(val):.1f}", f"{float(val):.2f}"]
+        # Rounded to a readable magnitude: 1,318,600 -> 1,319,000 / 1,320,000
+        for unit in (100, 1_000, 10_000, 100_000):
+            if abs(val) >= unit:
+                out.append(str(int(round(val / unit) * unit)))
+        # Restated in thousands or millions: "$1.3 million", "$705k"
+        for div in (1_000, 1_000_000):
+            if abs(val) >= div:
+                q = val / div
+                out += [f"{q:.1f}", f"{q:.2f}", str(int(round(q)))]
     return out
 
 
-def verify_brief(text: str, facts: dict) -> "tuple[bool, list[str]]":
-    """Every number in the brief must be a number we supplied.
+def verify_brief(text: str, facts: dict) -> "tuple[bool, list[str], list[str]]":
+    """Check the brief against the fact sheet on two axes.
 
-    Allowed: the fact-sheet values, and any of them written without decimals.
-    Anything else is a hallucinated figure and the brief is rejected.
+    Returns (ok, unexplained, misused).
+
+    `unexplained` - a figure that is not one of ours at all. An invention.
+    `misused`     - one of our figures, written in a unit it does not have.
+                    "the tax rate is 44.98%" where 44.98 is a mill rate.
+
+    The second list is the one that matters. Layer 1 on its own passed 9 of 12
+    briefs that misstated the tax rate; every number in them was real.
     """
-    allowed: "set[str]" = set()
+    allowed: "dict[str, set[str]]" = {}
 
-    def admit(x: float) -> None:
-        """Admit a figure and the ways a writer legitimately restates it."""
-        for val in (x, abs(x)):
-            allowed.add(str(val))
-            allowed.add(str(int(val)))
-            allowed.add(f"{float(val):.1f}")
-            allowed.add(f"{float(val):.2f}")
-            # Rounded to a readable magnitude: 1,318,600 -> 1,319,000 / 1,320,000
-            for unit in (100, 1_000, 10_000, 100_000):
-                if abs(val) >= unit:
-                    allowed.add(str(int(round(val / unit) * unit)))
-            # Restated in thousands or millions: "$1.3 million", "$705k"
-            for div in (1_000, 1_000_000):
-                if abs(val) >= div:
-                    q = val / div
-                    allowed.add(f"{q:.1f}")
-                    allowed.add(f"{q:.2f}")
-                    allowed.add(str(int(round(q))))
+    def admit(value: float, unit: str) -> None:
+        for form in _restatements(value):
+            allowed.setdefault(form, set()).add(unit)
 
-    for v in facts.values():
+    for k, v in facts.items():
         if isinstance(v, (int, float)) and not isinstance(v, bool):
-            admit(float(v))
-    # The year and small ordinals in prose ("3 bedrooms" style) are not in play,
-    # but single digits under 10 are common in ordinary sentences and safe.
-    allowed |= {str(i) for i in range(0, 10)}
+            admit(float(v), _unit_of(k))
+    # Single digits are ordinary sentence furniture and carry no claim.
+    for i in range(10):
+        allowed.setdefault(str(i), set()).add("other")
 
-    unexplained = sorted(t for t in _numeric_tokens(text) if t not in allowed)
-    return (len(unexplained) == 0), unexplained
+    # Structural constants, not data. The prompt now tells the model to describe
+    # the mill rate as "dollars of tax per $1,000 of assessed value", so a brief
+    # that follows that instruction contains a 1,000 that is not a fact about any
+    # town - and the self-test caught the verifier rejecting the one correctly
+    # worded mill-rate sentence. Admitted as dollars, which does leave a narrow
+    # hole: a brief claiming a tax of exactly "$1,000" would pass. Worth it to
+    # avoid punishing the phrasing we asked for.
+    allowed.setdefault("1000", set()).update({"usd", "other"})
+    allowed.setdefault("100", set()).add("other")
+
+    unexplained: "list[str]" = []
+    misused: "list[str]" = []
+    for dollar, raw, pct in _NUM.findall(text):
+        token = raw.replace(",", "").rstrip(".")
+        if not token:
+            continue
+        written = _written_unit(dollar, pct)
+        units = allowed.get(token)
+        if units is None:
+            unexplained.append(token)
+        elif not _compatible(written, units):
+            shown = f"${token}" if written == "usd" else f"{token}%"
+            misused.append(f"{shown} (is {'/'.join(sorted(units))}, not {written})")
+
+    return (not unexplained and not misused,
+            sorted(set(unexplained)), sorted(set(misused)))
 
 
 # --------------------------------------------------------------------------
@@ -220,20 +334,79 @@ def generate(sheets: "list[dict]", model_id: str = MODEL_ID, dtype: str = "float
             )
         text = tok.decode(out[0][inputs["input_ids"].shape[1]:], skip_special_tokens=True).strip()
 
-        ok, unexplained = verify_brief(text, facts)
+        ok, unexplained, misused = verify_brief(text, facts)
         results.append({
             "town": facts["town"],
             "facts": facts,
             "brief": text,
             "grounded": ok,
             "unexplained_numbers": unexplained,
+            "misused_numbers": misused,
         })
         flag = "OK " if ok else "REJECT"
         print(f"  [{flag}] {facts['town']}")
-        if not ok:
-            print(f"          ungrounded figures: {unexplained}")
+        if unexplained:
+            print(f"          not ours: {unexplained}")
+        if misused:
+            print(f"          wrong unit: {misused}")
 
     return results
+
+
+# --------------------------------------------------------------------------
+# Self-test
+# --------------------------------------------------------------------------
+# Cases taken verbatim from run 20260903-125141, where the traceability-only
+# verifier passed every one of the wrong ones. Run: python gemma_briefs.py --selftest
+
+
+_SELFTEST_FACTS = {
+    "town": "Waterbury", "year": 2024, "median_price": 375000,
+    "sales_count": 921, "mill_rate": 44.98, "est_annual_tax": 7250,
+    "assessment_ratio_pct": 43, "prior_year": 2019,
+    "prior_median_price": 140000, "five_year_change_pct": 167.9,
+    "busiest_street": "Baldwin St", "busiest_street_sales": 310,
+    "data_start_year": 2001, "effective_tax_pct": 1.93,
+}
+
+
+def _selftest() -> int:
+    f = _SELFTEST_FACTS
+    cases = [
+        # (text, should_pass, what it is testing)
+        ("Waterbury's median sale price was $375,000 across 921 sales.",
+         True, "plain restatement of supplied figures"),
+        ("The mill rate is 44.98 dollars per $1,000 of assessed value.",
+         True, "mill rate written bare - correct, must not be rejected"),
+        ("The town's mill rate is $44.98 per $1,000 of assessed value.",
+         True, "mill rate with a dollar sign - also correct, also must not be rejected"),
+        ("Waterbury's property tax rate is 44.98%.",
+         False, "THE BUG: mill rate written as a percentage"),
+        ("That tax is 1.93% of the sale price.",
+         True, "the real share-of-price figure, correctly united"),
+        ("Prices rose 167.9% from 2019.",
+         True, "a percentage fact written as a percentage"),
+        ("Baldwin St has seen 310 sales since 2001.",
+         False if "data_start_year" not in f else True,
+         "2001 comes from the prompt and is now a supplied fact"),
+        ("The median price was $412,000.",
+         False, "an invented figure"),
+        ("The assessment ratio is 43%.",
+         True, "a genuine percentage fact"),
+        ("Annual tax came to $43.",
+         False, "a percentage fact wearing a dollar sign"),
+    ]
+    failures = 0
+    for text, want, why in cases:
+        ok, unexplained, misused = verify_brief(text, f)
+        mark = "ok  " if ok == want else "FAIL"
+        if ok != want:
+            failures += 1
+        print(f"  [{mark}] expected {'pass' if want else 'reject'}: {why}")
+        if ok != want or not ok:
+            print(f"         not-ours={unexplained} wrong-unit={misused}")
+    print(f"\n{len(cases) - failures}/{len(cases)} self-test cases behaved as expected.")
+    return 1 if failures else 0
 
 
 def main() -> None:
@@ -244,7 +417,36 @@ def main() -> None:
     ap.add_argument("--model", default=MODEL_ID)
     ap.add_argument("--dtype", default="float16",
                     choices=["float16", "bfloat16", "float32"])
+    ap.add_argument("--selftest", action="store_true",
+                    help="exercise verify_brief on known-good and known-bad text")
+    ap.add_argument("--reverify", metavar="BRIEFS_JSON",
+                    help="re-run verification over briefs already generated and "
+                         "rewrite their verdicts in place. The verdicts are a pure "
+                         "function of the text and the fact sheet, so improving the "
+                         "verifier does not need another GPU run.")
     args = ap.parse_args()
+
+    if args.selftest:
+        raise SystemExit(_selftest())
+
+    if args.reverify:
+        briefs = json.load(open(args.reverify))
+        changed = 0
+        for b in briefs:
+            was = b.get("grounded")
+            ok, unexplained, misused = verify_brief(b["brief"], b["facts"])
+            b["grounded"] = ok
+            b["unexplained_numbers"] = unexplained
+            b["misused_numbers"] = misused
+            if was != ok:
+                changed += 1
+                print(f"  {b['town']}: {was} -> {ok}")
+        with open(args.reverify, "w") as f:
+            json.dump(briefs, f, indent=2)
+        n_ok = sum(b["grounded"] for b in briefs)
+        print(f"\n{n_ok}/{len(briefs)} pass ({changed} verdict(s) changed). "
+              f"Rewrote {args.reverify}")
+        raise SystemExit(0)
 
     sheets = build_fact_sheets(args.artifacts, args.towns)
     print(f"Built {len(sheets)} fact sheets from pipeline output.\n")
@@ -252,7 +454,11 @@ def main() -> None:
     results = generate(sheets, args.model, args.dtype)
 
     n_ok = sum(r["grounded"] for r in results)
-    print(f"\nGrounded: {n_ok}/{len(results)} briefs passed numeric verification.")
+    n_inv = sum(1 for r in results if r["unexplained_numbers"])
+    n_mis = sum(1 for r in results if r["misused_numbers"])
+    print(f"\nVerified: {n_ok}/{len(results)} briefs passed.")
+    print(f"  {n_inv} contained a figure that is not ours (invented)")
+    print(f"  {n_mis} contained one of our figures in the wrong unit")
 
     with open(args.out, "w") as f:
         json.dump(results, f, indent=2)

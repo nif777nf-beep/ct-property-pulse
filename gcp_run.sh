@@ -178,6 +178,11 @@ else
 fi
 
 # ------------------------------------------------------------- execution ----
+# If this fails with "does not have enough resources", that is a capacity
+# stockout, not a quota problem: L4s are simply all busy in this region right
+# now. Re-run in a few minutes, or try a different G2 shape - every G2 machine
+# type carries the same single L4, so MACHINE=g2-standard-8 needs identical GPU
+# quota but schedules onto a different pool.
 say "Submitting notebook execution (blocks until the run finishes)"
 EXEC_NAME="ct-pulse-${STAMP}"
 OUT_URI="gs://${BUCKET}/runs/${STAMP}"

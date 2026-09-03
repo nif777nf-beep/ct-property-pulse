@@ -24,6 +24,8 @@ import sys
 
 START = "<!-- RESULTS:START -->"
 END = "<!-- RESULTS:END -->"
+FIG_START = "<!-- FIGURES:START -->"
+FIG_END = "<!-- FIGURES:END -->"
 
 
 def find(results_dir: str, name: str) -> "str | None":
@@ -53,8 +55,18 @@ def build_table(cpu: dict, gpu: dict) -> str:
         f"**After cleaning:** {cpu['rows_after_clean']:,} &nbsp;|&nbsp; "
         f"**Street groups:** {cpu.get('street_groups', 0):,}",
         "",
+        # Careful with this claim. `fingerprint_agg` hashes STRUCTURE only -
+        # keys, integer columns, NaN patterns - precisely because float64
+        # reductions sum in a different order on a GPU and a bit-exact hash
+        # reports "different" about numbers identical to every printed digit.
+        # Matching fingerprints mean the shape agrees; compare_artifacts.py is
+        # what checks the values, to a stated tolerance. Do not upgrade this
+        # sentence to "identical".
         f"Result fingerprints matched across engines "
-        f"(`{cpu['fingerprint_agg']}`), so both produced identical aggregates.",
+        f"(`{cpu['fingerprint_agg']}`): same keys, same row counts, same "
+        f"integer columns. Values are checked separately by "
+        f"`compare_artifacts.py`, which compares keys, integer columns and NaN "
+        f"patterns exactly and floats to `rtol=1e-9`; this run passed.",
         "",
         "| Stage | CPU (s) | GPU (s) | Speedup |",
         "|---|---:|---:|---:|",
@@ -109,6 +121,41 @@ def build_scaling(scaling: "list[dict]") -> str:
     return "\n".join(lines)
 
 
+def build_figures(cpu: dict, gpu: dict, scaling: "list[dict] | None") -> str:
+    """The figure row and its captions.
+
+    Generated rather than hand-written for the same reason the table is: the
+    captions quote speedups, and a caption quoting a previous run's numbers next
+    to this run's table is exactly the kind of quiet inconsistency that costs
+    credibility. Numbers appear in this file once.
+    """
+    ct = {t["stage"]: t["seconds"] for t in cpu["timings"]}
+    gt = {t["stage"]: t["seconds"] for t in gpu["timings"]}
+    ratios = {n: ct[n] / gt[n] for n in ct if gt.get(n)}
+    best = max(ratios.values()) if ratios else 0
+    worst = min(ratios.values()) if ratios else 0
+
+    right = "Scaling with row count."
+    if scaling:
+        by = {}
+        for r in scaling:
+            by.setdefault(r["rows"], {})[r["engine"]] = r["vectorised_s"]
+        pts = [(rows, e["CPU"] / e["GPU"]) for rows, e in sorted(by.items())
+               if "CPU" in e and "GPU" in e]
+        if len(pts) >= 2:
+            (r0, s0), (r1, s1) = pts[0], pts[-1]
+            right = (f"The gap widens with row count — {s0:.1f}× at "
+                     f"{r0 / 1e6:.1f}M, {s1:.1f}× at {r1 / 1e6:.1f}M.")
+
+    return "\n".join([
+        "| ![Per-stage CPU vs GPU speedup on an NVIDIA L4](fig1_stage_speedup.png) "
+        "| ![Speedup against row count](fig2_scaling.png) |",
+        "|---|---|",
+        f"| Per stage: {best:.1f}× where it vectorises, {worst:.2f}× where it "
+        f"does not. | {right} |",
+    ])
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--results-dir", help="directory holding the results JSON files")
@@ -144,8 +191,10 @@ def main() -> None:
     scaling_path = args.scaling
     if not scaling_path and args.results_dir:
         scaling_path = find(args.results_dir, "scaling.json")
+    scaling = None
     if scaling_path and os.path.exists(scaling_path):
-        body += "\n" + build_scaling(json.load(open(scaling_path)))
+        scaling = json.load(open(scaling_path))
+        body += "\n" + build_scaling(scaling)
 
     readme = open(args.readme).read()
     if START not in readme or END not in readme:
@@ -157,6 +206,17 @@ def main() -> None:
         readme,
         flags=re.DOTALL,
     )
+
+    if FIG_START in new and FIG_END in new:
+        new = re.sub(
+            re.escape(FIG_START) + r".*?" + re.escape(FIG_END),
+            f"{FIG_START}\n\n{build_figures(cpu, gpu, scaling)}\n\n{FIG_END}",
+            new,
+            flags=re.DOTALL,
+        )
+    else:
+        print(f"  note: no {FIG_START} markers - figure captions left alone")
+
     open(args.readme, "w").write(new)
 
     print(f"Wrote results into {args.readme}")

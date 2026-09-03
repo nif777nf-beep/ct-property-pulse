@@ -319,11 +319,26 @@ from IPython.display import Markdown, display
 
 briefs = json.load(open("briefs.json"))
 n_ok = sum(b["grounded"] for b in briefs)
+n_inv = sum(1 for b in briefs if b["unexplained_numbers"])
+n_mis = sum(1 for b in briefs if b.get("misused_numbers"))
 
-display(Markdown(f"**{n_ok} of {len(briefs)} briefs passed numeric grounding verification.**"))
+display(Markdown(
+    f"**{n_ok} of {len(briefs)} briefs passed verification.** "
+    f"{n_inv} contained an invented figure; {n_mis} contained one of our own "
+    f"figures in the wrong unit \u2014 a real number attached to the wrong "
+    f"concept, which is the failure mode a traceability check cannot see."
+))
 
 for b in briefs:
-    badge = "PASS" if b["grounded"] else f"REJECTED - ungrounded: {b['unexplained_numbers']}"
+    if b["grounded"]:
+        badge = "PASS"
+    else:
+        why = []
+        if b["unexplained_numbers"]:
+            why.append(f"not ours: {b['unexplained_numbers']}")
+        if b.get("misused_numbers"):
+            why.append(f"wrong unit: {b['misused_numbers']}")
+        badge = "REJECTED - " + "; ".join(why)
     f = b["facts"]
     display(Markdown(
         f"### {f['town']} &nbsp;<sub>`{badge}`</sub>\\n"
@@ -351,18 +366,46 @@ def resolve_hf_token():
     if os.environ.get("HF_TOKEN"):
         print("Using HF_TOKEN from the environment.")
         return os.environ["HF_TOKEN"]
+    # Secret Manager over plain REST, deliberately.
+    #
+    # `google-cloud-secret-manager` is NOT installed on the Colab Enterprise
+    # runtime - a headless run died here with ImportError after 28 minutes of
+    # perfectly good GPU work. Pip-installing it mid-notebook would fix the
+    # import but risks pulling a different protobuf/grpc under the RAPIDS stack
+    # that is already loaded, which is a worse failure and a slower one to find.
+    #
+    # `google.auth` is always present (google-cloud-storage depends on it, and
+    # section 10 needs that), so authorise a session with it and call the REST
+    # endpoint directly. No new dependency, nothing to conflict.
     try:
+        import base64
         import google.auth
-        from google.cloud import secretmanager
+        from google.auth.transport.requests import AuthorizedSession
 
-        _, project = google.auth.default()
-        client = secretmanager.SecretManagerServiceClient()
-        name = f"projects/{project}/secrets/hf-token/versions/latest"
-        token = client.access_secret_version(name=name).payload.data.decode().strip()
+        creds, project = google.auth.default(
+            scopes=["https://www.googleapis.com/auth/cloud-platform"])
+        # google.auth.default() can return project=None depending on how the
+        # runtime is credentialed, which would quietly build a URL containing
+        # "projects/None" and fail as a 403 that looks like a permissions
+        # problem. Pin it down before building the URL.
+        project = (project
+                   or globals().get("project_id")
+                   or os.environ.get("GOOGLE_CLOUD_PROJECT")
+                   or os.environ.get("CLOUD_ML_PROJECT_ID"))
+        if not project:
+            raise RuntimeError(
+                "could not determine the GCP project for the Secret Manager lookup")
+        resp = AuthorizedSession(creds).get(
+            f"https://secretmanager.googleapis.com/v1/projects/{project}"
+            "/secrets/hf-token/versions/latest:access",
+            timeout=30)
+        resp.raise_for_status()
+        token = base64.b64decode(resp.json()["payload"]["data"]).decode().strip()
         print(f"Using hf-token from Secret Manager (project {project}).")
         return token
     except Exception as e:
-        print(f"Secret Manager unavailable ({type(e).__name__}); falling back.")
+        # Print the message, not just the type. "ImportError" alone cost a run.
+        print(f"Secret Manager unavailable ({type(e).__name__}: {e}); falling back.")
     return None
 
 
@@ -518,7 +561,15 @@ scaling
     c.append(code(HF_LOGIN))
     c.append(code("!pip install -q -U transformers accelerate"))
     c.append(writefile_cell("gemma_briefs.py"))
-    c.append(code("!python gemma_briefs.py --artifacts artifacts --out briefs.json --towns 12"))
+    c.append(code("""
+# subprocess, not `!python` - a `!` magic ignores the exit code, so a failure
+# here would scroll past and section 10 would upload a run with briefs.json
+# quietly missing. Same trap as the pipeline cells.
+import subprocess, sys
+subprocess.run([sys.executable, "gemma_briefs.py",
+                "--artifacts", "artifacts", "--out", "briefs.json",
+                "--towns", "12"], check=True)
+"""))
     c.append(code(BRIEFS_DISPLAY))
 
     c.append(md("## 6. What the data says"))
@@ -774,9 +825,15 @@ The L4 is an Ada-generation card, so it supports **bfloat16** natively - which i
 Gemma 3 was trained in. On a T4 (Turing) you would fall back to float16 and risk
 overflow. One of the small, real advantages of the better GPU.
 """))
-    c.append(code(
-        "!python gemma_briefs.py --artifacts artifacts --out briefs.json "
-        "--towns 12 --dtype bfloat16"))
+    c.append(code("""
+# subprocess, not `!python` - see the pipeline cells. A `!` magic ignores the
+# exit code, so a Gemma failure would scroll past and section 10 would upload a
+# run with briefs.json quietly missing.
+import subprocess, sys
+subprocess.run([sys.executable, "gemma_briefs.py",
+                "--artifacts", "artifacts", "--out", "briefs.json",
+                "--towns", "12", "--dtype", "bfloat16"], check=True)
+"""))
     c.append(code(BRIEFS_DISPLAY))
 
     c.append(md("## 8. What the data says"))
