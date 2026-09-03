@@ -404,7 +404,12 @@ print("pandas", pd.__version__, "| numpy", np.__version__, "| matplotlib", matpl
 
     c.append(md(DATA_INTRO))
     c.append(writefile_cell("prepare_data.py"))
-    c.append(code("!python prepare_data.py --data-dir data"))
+    c.append(code("""
+import subprocess, sys
+# check=True: a schema mismatch at the portal must stop the run here, not
+# silently hand a half-empty frame to the pipeline.
+subprocess.run([sys.executable, "prepare_data.py", "--data-dir", "data"], check=True)
+"""))
 
     c.append(md(PIPELINE_INTRO))
     c.append(writefile_cell("ct_pipeline.py"))
@@ -414,8 +419,25 @@ print("pandas", pd.__version__, "| numpy", np.__version__, "| matplotlib", matpl
 
 `python -m cudf.pandas` is the entire difference between these two commands.
 """))
-    c.append(code("!python ct_pipeline.py --data-dir data --out results_cpu.json --artifacts artifacts_cpu"))
-    c.append(code("!python -m cudf.pandas ct_pipeline.py --data-dir data --out results_gpu.json --artifacts artifacts"))
+    c.append(code("""
+# subprocess, not `!python`. A `!` magic ignores the exit code, so a pipeline
+# crash would scroll past and surface much later as a confusing
+# FileNotFoundError on the results file. check=True stops here instead.
+import subprocess, sys
+
+def run_pipeline(*extra, engine="CPU"):
+    cmd = [sys.executable]
+    if engine == "GPU":
+        cmd += ["-m", "cudf.pandas"]
+    cmd += ["ct_pipeline.py", "--data-dir", "data", *extra]
+    print(f"$ {' '.join(cmd)}\\n")
+    subprocess.run(cmd, check=True)
+
+run_pipeline("--out", "results_cpu.json", "--artifacts", "artifacts_cpu", engine="CPU")
+"""))
+    c.append(code("""
+run_pipeline("--out", "results_gpu.json", "--artifacts", "artifacts", engine="GPU")
+"""))
 
     c.append(md(CORRECTNESS_INTRO))
     c.append(code(CORRECTNESS_CODE))
@@ -529,7 +551,12 @@ except ImportError:
 
     c.append(md(DATA_INTRO))
     c.append(writefile_cell("prepare_data.py"))
-    c.append(code("!python prepare_data.py --data-dir data"))
+    c.append(code("""
+import subprocess, sys
+# check=True: a schema mismatch at the portal must stop the run here, not
+# silently hand a half-empty frame to the pipeline.
+subprocess.run([sys.executable, "prepare_data.py", "--data-dir", "data"], check=True)
+"""))
 
     c.append(md(PIPELINE_INTRO))
     c.append(writefile_cell("ct_pipeline.py"))
@@ -540,8 +567,25 @@ except ImportError:
 Each run is its own process, so the CPU baseline is genuinely clean - no kernel restart
 required, and no chance of a patched `pandas` leaking across the comparison.
 """))
-    c.append(code("!python ct_pipeline.py --data-dir data --out results_cpu.json --artifacts artifacts_cpu"))
-    c.append(code("!python -m cudf.pandas ct_pipeline.py --data-dir data --out results_gpu.json --artifacts artifacts"))
+    c.append(code("""
+# subprocess, not `!python`. A `!` magic ignores the exit code, so a pipeline
+# crash would scroll past and surface much later as a confusing
+# FileNotFoundError on the results file. check=True stops here instead.
+import subprocess, sys
+
+def run_pipeline(*extra, engine="CPU"):
+    cmd = [sys.executable]
+    if engine == "GPU":
+        cmd += ["-m", "cudf.pandas"]
+    cmd += ["ct_pipeline.py", "--data-dir", "data", *extra]
+    print(f"$ {' '.join(cmd)}\\n")
+    subprocess.run(cmd, check=True)
+
+run_pipeline("--out", "results_cpu.json", "--artifacts", "artifacts_cpu", engine="CPU")
+"""))
+    c.append(code("""
+run_pipeline("--out", "results_gpu.json", "--artifacts", "artifacts", engine="GPU")
+"""))
 
     c.append(md(CORRECTNESS_INTRO))
     c.append(code(CORRECTNESS_CODE))
