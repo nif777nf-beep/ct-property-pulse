@@ -66,9 +66,30 @@ at all**, and knowing which is which is the actual skill.
 CORRECTNESS_INTRO = """
 ### Correctness first
 
-A speedup that changes the answer is not a speedup. Both runs fingerprint their output
-tables (SHA-256 over the sorted, rounded aggregate). The fingerprints must match before
-any timing number is worth reading.
+A speedup that changes the answer is not a speedup. So nothing below is worth reading
+until the two runs are shown to agree.
+
+**But "agree" needs defining, and my first attempt got it wrong.** The original check
+hashed the rounded output tables and required the hashes to match. On the first real run
+it failed - and the failure was the check's fault, not the pipeline's.
+
+A GPU reduction sums in a different order than a serial CPU one, and floating-point
+addition is not associative. The measured disagreement was **5.8e-11 absolute, 2.5e-16
+relative** - float64 epsilon, in 10 of 4,497 rows of one column. Every digit anyone
+would ever print is identical. But `round(x, 2)` is a cliff: a value a hair either side
+of a half-cent boundary rounds differently, the string changes, and the hash diverges
+completely.
+
+Bit-identical is simply the wrong bar for floating point. The right bar is:
+
+- **same rows, same keys** - exact
+- **integer columns** (counts) - exact, no tolerance
+- **NaN patterns** - exact
+- **float columns** - within a stated tolerance, with the worst deviation reported
+
+`rtol=1e-9` is about seven orders of magnitude looser than float64 epsilon and seven
+orders tighter than one cent on a million-dollar house. A real logic bug cannot hide in
+that gap.
 """
 
 CORRECTNESS_CODE = """
@@ -83,13 +104,23 @@ print(f"Rows in    : {cpu['rows_in']:,}  ->  after cleaning: {cpu['rows_after_cl
 print(f"Aggregate rows: {cpu['agg_rows']:,} | street groups: {cpu['street_groups']:,}")
 print()
 
+# Structural fingerprints: same rows, same counts. Exact by construction -
+# these hash only keys and integer columns, never floats.
 for key in ["fingerprint_agg", "fingerprint_ranks"]:
     match = cpu[key] == gpu[key]
     print(f"{key:20} CPU={cpu[key]}  GPU={gpu[key]}  {'MATCH' if match else 'MISMATCH'}")
 
-assert cpu["fingerprint_agg"] == gpu["fingerprint_agg"], "GPU produced different aggregates"
-assert cpu["fingerprint_ranks"] == gpu["fingerprint_ranks"], "GPU produced different rankings"
-print("\\nIdentical results on both engines.")
+assert cpu["fingerprint_agg"] == gpu["fingerprint_agg"], "row structure differs"
+assert cpu["fingerprint_ranks"] == gpu["fingerprint_ranks"], "ranking structure differs"
+print()
+"""
+
+COMPARE_CODE = """
+# Value comparison: a stated tolerance and a measured deviation, not a boolean.
+# Exits non-zero on a material difference, so check=True halts the notebook.
+import subprocess, sys
+subprocess.run([sys.executable, "compare_artifacts.py", "artifacts_cpu", "artifacts"],
+               check=True)
 """
 
 TIMINGS_CODE = """
@@ -413,6 +444,7 @@ subprocess.run([sys.executable, "prepare_data.py", "--data-dir", "data"], check=
 
     c.append(md(PIPELINE_INTRO))
     c.append(writefile_cell("ct_pipeline.py"))
+    c.append(writefile_cell("compare_artifacts.py"))
 
     c.append(md("""
 ## 3. Benchmark: the same file, two engines
@@ -441,6 +473,7 @@ run_pipeline("--out", "results_gpu.json", "--artifacts", "artifacts", engine="GP
 
     c.append(md(CORRECTNESS_INTRO))
     c.append(code(CORRECTNESS_CODE))
+    c.append(code(COMPARE_CODE))
     c.append(md("### Where the time went"))
     c.append(code(TIMINGS_CODE))
     c.append(md(STYLE_INTRO))
@@ -560,6 +593,7 @@ subprocess.run([sys.executable, "prepare_data.py", "--data-dir", "data"], check=
 
     c.append(md(PIPELINE_INTRO))
     c.append(writefile_cell("ct_pipeline.py"))
+    c.append(writefile_cell("compare_artifacts.py"))
 
     c.append(md("""
 ## 3. Benchmark: the same file, two engines
@@ -589,6 +623,7 @@ run_pipeline("--out", "results_gpu.json", "--artifacts", "artifacts", engine="GP
 
     c.append(md(CORRECTNESS_INTRO))
     c.append(code(CORRECTNESS_CODE))
+    c.append(code(COMPARE_CODE))
     c.append(md("### Where the time went"))
     c.append(code(TIMINGS_CODE))
     c.append(md(STYLE_INTRO))

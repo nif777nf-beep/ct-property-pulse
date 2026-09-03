@@ -333,12 +333,23 @@ def row_apply_known_fallback(sales: pd.DataFrame) -> int:
 
 
 def fingerprint(df: pd.DataFrame, cols: "list[str]") -> str:
-    """Stable hash of a result table, so CPU and GPU runs can be proved equal."""
-    d = df[cols].copy()
-    for c in cols:
-        if d[c].dtype.kind == "f":
-            d[c] = d[c].round(2)
-    d = d.sort_values(cols).reset_index(drop=True)
+    """Hash of a result table's STRUCTURE - keys and exact integer columns only.
+
+    Deliberately excludes float columns. An earlier version hashed rounded
+    floats, and that was a mistake: a GPU reduction sums in a different order,
+    floating-point addition is not associative, and a last-bit difference of
+    ~1e-16 relative can land either side of a round(x, 2) boundary and change
+    the string entirely. The hash then screams "different results" about
+    numbers that agree to every digit a human would print.
+
+    So the hash answers "are these the same rows, with the same counts?" -
+    a question with a genuinely exact answer. Whether the floats agree is a
+    question about tolerance, and compare_artifacts.py answers that one
+    properly, with a measured deviation instead of a boolean.
+    """
+    usable = [c for c in cols if c in df.columns and df[c].dtype.kind != "f"]
+    d = df[usable].copy()
+    d = d.sort_values(usable).reset_index(drop=True)
     payload = d.to_csv(index=False)
     if not isinstance(payload, str):
         payload = str(payload)
@@ -421,8 +432,8 @@ def main() -> None:
         "total_seconds": round(total, 4),
         "vectorised_seconds": vectorised,
         "timings": TIMINGS,
-        "fingerprint_agg": fingerprint(agg, ["town", "year", "propertytype", "median_price"]),
-        "fingerprint_ranks": fingerprint(ranks, ["town", "median_price"]),
+        "fingerprint_agg": fingerprint(agg, ["town", "year", "propertytype", "sales"]),
+        "fingerprint_ranks": fingerprint(ranks, ["town", "sales"]),
     }
 
     print("-" * 62)
@@ -437,6 +448,11 @@ def main() -> None:
         os.makedirs(args.artifacts, exist_ok=True)
         # to_pandas() materialises off-GPU when the accelerator is active.
         for name, df in [
+            # agg is saved so a CPU/GPU disagreement is diagnosable. It is the
+            # widest table (every town x year x property type, including years
+            # the mill-rate join later drops), so a difference that shows up
+            # nowhere else shows up here.
+            ("agg.parquet", agg),
             ("town_year.parquet", joined),
             ("monthly.parquet", monthly),
             ("ranks.parquet", ranks),

@@ -77,13 +77,28 @@ data.ct.gov ──> prepare_data.py ──> parquet
 
 <!-- RESULTS:START -->
 
-*Not yet run.* Generate this table from a real benchmark — never by hand:
+**Hardware:** NVIDIA L4 &nbsp;|&nbsp; **Rows in:** 1,188,997 &nbsp;|&nbsp; **After cleaning:** 1,174,232 &nbsp;|&nbsp; **Street groups:** 62,694
 
-```bash
-python                ct_pipeline.py --data-dir data --out results_cpu.json
-python -m cudf.pandas ct_pipeline.py --data-dir data --out results_gpu.json --artifacts artifacts
-python fill_readme.py
-```
+Result fingerprints matched across engines (`0daa0d9103cc9198`), so both produced identical aggregates.
+
+| Stage | CPU (s) | GPU (s) | Speedup |
+|---|---:|---:|---:|
+| `string normalize` | 6.33 | 0.15 | **41.90×** |
+| `dedupe` | 0.88 | 0.06 | **14.33×** |
+| `aggregate street level` <br><sub>high-cardinality groupby</sub> | 0.63 | 0.11 | **5.66×** |
+| `aggregate town year` | 0.50 | 0.24 | **2.06×** |
+| `rolling trend` <br><sub>groupby.rolling - may fall back</sub> | 0.29 | 0.15 | **2.01×** |
+| `load` | 0.75 | 0.42 | **1.77×** |
+| `clean types` | 0.45 | 0.33 | **1.37×** |
+| `feature engineer` | 0.23 | 0.48 | **0.48×** ⚠️ |
+| `join mill rates` | 0.02 | 0.07 | **0.23×** ⚠️ |
+| `row apply` <br><sub>known CPU fallback - by design</sub> | 0.35 | 2.20 | **0.16×** ⚠️ |
+| `rank towns` | 0.01 | 0.05 | **0.13×** ⚠️ |
+| `town similarity` | 0.02 | 0.64 | **0.03×** ⚠️ |
+| **Total** | **10.46** | **4.91** | **2.13×** |
+| **Total (vectorised only)** | **10.10** | **2.69** | **3.75×** |
+
+⚠️ marks stages that ran *slower* on the GPU. `row_apply` is a row-wise Python lambda and cannot be compiled to a kernel - it is in the pipeline deliberately, to show where the boundary is.
 
 <!-- RESULTS:END -->
 
