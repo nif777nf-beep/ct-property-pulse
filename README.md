@@ -9,6 +9,8 @@ Gemma — with every generated number verified against the computed figures.
 Built for the Google Cloud × NVIDIA Golden Ticket contest.
 Learning path: **Speed Up Data Analytics on GPUs**.
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/MarianneRay/ct-property-pulse/blob/main/CT_Property_Pulse.ipynb)
+
 <!-- FIGURES:START -->
 
 | ![Per-stage CPU vs GPU speedup on an NVIDIA L4](fig1_stage_speedup.png) | ![Speedup against row count](fig2_scaling.png) |
